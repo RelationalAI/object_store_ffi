@@ -37,6 +37,9 @@ use crud_ops::{BulkResponse, Response};
 mod stream;
 use stream::{GetStreamResponse, PutStreamResponse};
 
+mod url_stream;
+pub use url_stream::get_url_stream_reader;
+
 mod metrics;
 pub use metrics::InstrumentedAllocator;
 
@@ -475,7 +478,7 @@ impl Client {
     }
 }
 
-fn parse_retry_config(map: &mut HashMap<String, String>) -> crate::Result<RetryConfig> {
+pub(crate) fn parse_retry_config(map: &mut HashMap<String, String>) -> crate::Result<RetryConfig> {
     let mut retry_config = RetryConfig::default();
     if let Some(value) = map.remove("max_retries") {
         retry_config.max_retries = value.parse()

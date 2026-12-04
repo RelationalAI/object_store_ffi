@@ -40,7 +40,7 @@ bytes = "1.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 futures-util = "0.3"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "hickory-dns"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "hickory-dns", "stream"] }
 # object_store = { version = "0.10.1", features = ["azure", "aws"] }
 # Pinned to a specific commit while waiting for upstream
 object_store = { git = "https://github.com/RelationalAI/arrow-rs.git", tag = "v0.11.3-beta1", features = ["azure", "aws", "experimental-azure-list-offset", "experimental-arbitrary-list-prefix"] }
@@ -86,6 +86,9 @@ openssl = { version = "0.10.66" }
 openssl = { version = "0.10.66", features = ["vendored"] }
 
 [dev-dependencies]
+# Turns on reqwest's own response decoding in test builds, as another crate in a build can,
+# to check that `get_url_stream` keeps it off (see `http_client`).
+reqwest = { version = "0.12", default-features = false, features = ["gzip", "deflate", "zstd", "brotli"] }
 rcgen = "0.13"
 tokio-rustls = { version = "0.26", default-features = false }
 criterion = { version = "0.4", default-features = false, features = ["cargo_bench_support", "html_reports"] }
