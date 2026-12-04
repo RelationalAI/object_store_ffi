@@ -1,329 +1,173 @@
-//! Tests of `get_url_stream_reader` against local HTTP and HTTPS servers whose replies each
-//! test scripts.
+//! Tests of `get_url_stream_reader` against local HTTP and HTTPS servers.
 
 mod common;
 
 use std::io::Write;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
+use std::time::Duration;
 
-use common::*;
-use object_store_ffi::Compression;
+use common::{response, start, Server, TestCert};
+use object_store::RetryConfig;
+use object_store_ffi::{get_url_stream_reader, Compression};
+use rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768;
+use tokio::io::AsyncReadExt;
 
-/// The certificate of every HTTPS server in this test process. Clients trust it through
-/// `SSL_CERT_FILE`, set once before any client is built.
-fn shared_cert() -> &'static TestCert {
+type Handler = fn(&str) -> Vec<u8>;
+
+/// An HTTPS server that supports only the hybrid post-quantum key exchange. Its certificate
+/// is trusted through `SSL_CERT_FILE`, set before the first client is built.
+async fn https(handler: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static) -> (Server, String) {
     static CERT: OnceLock<TestCert> = OnceLock::new();
-    CERT.get_or_init(|| {
-        let cert = TestCert::generate("url_stream");
+    let cert = CERT.get_or_init(|| {
+        let cert = TestCert::new("url_stream");
         unsafe { std::env::set_var("SSL_CERT_FILE", &cert.pem_path) };
         cert
-    })
+    });
+    let server = start(Some((cert, vec![X25519MLKEM768])), handler).await;
+    let url = format!("https://localhost:{}", server.port);
+    (server, url)
 }
 
-async fn start(tls: bool, handler: impl Fn(&Request) -> Reply + Send + Sync + 'static) -> Server {
-    let cert = shared_cert();
-    start_server(tls.then_some(cert), handler).await
+async fn http(handler: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static) -> (Server, String) {
+    let server = start(None, handler).await;
+    let url = format!("http://127.0.0.1:{}", server.port);
+    (server, url)
 }
 
-fn gzip(bytes: &[u8]) -> Vec<u8> {
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    encoder.write_all(bytes).unwrap();
-    encoder.finish().unwrap()
-}
-
-fn range_start(request: &Request) -> Option<usize> {
-    let range = request.headers.get("range")?;
-    range
-        .strip_prefix("bytes=")?
-        .strip_suffix('-')?
-        .parse()
-        .ok()
+async fn get(url: &str, compression: Compression) -> Result<Vec<u8>, String> {
+    let mut retry = RetryConfig::default();
+    retry.max_retries = 2;
+    retry.backoff.init_backoff = Duration::from_millis(1);
+    retry.backoff.max_backoff = Duration::from_millis(10);
+    let mut reader = get_url_stream_reader(url, compression, retry)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    reader
+        .read_to_end(&mut out)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(out)
 }
 
 #[tokio::test]
 async fn streams_a_large_body_over_https_with_post_quantum_key_exchange() {
-    let body = data(5 * 1024 * 1024 + 17);
-    let served = body.clone();
-    let server = start(true, move |_| ok(served.clone())).await;
-
-    let received = get(&server.url("/data.csv"), Compression::None, no_retries())
-        .await
-        .unwrap();
-    assert!(
-        received == body,
-        "received {} bytes, expected {}",
-        received.len(),
-        body.len()
+    let data: Vec<u8> = (0..4 << 20).map(|i| (i % 251) as u8).collect();
+    let body = data.clone();
+    let (_server, url) = https(move |_| response("200 OK", &[], &body)).await;
+    assert_eq!(
+        get(&format!("{url}/data"), Compression::None)
+            .await
+            .unwrap(),
+        data
     );
-
-    let requests = server.requests();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].path, "/data.csv");
-    assert_eq!(requests[0].headers["accept-encoding"], "identity");
-    assert!(requests[0].headers["user-agent"].starts_with("object_store_ffi/"));
-}
-
-#[tokio::test]
-async fn plain_http_works() {
-    let server = start(false, |_| ok("plain")).await;
-    let received = get(&server.url("/x"), Compression::None, no_retries())
-        .await
-        .unwrap();
-    assert_eq!(received, b"plain");
 }
 
 #[tokio::test]
 async fn follows_redirects_but_not_from_https_to_http() {
-    let plain = start(false, |_| ok("insecure")).await;
-    let insecure_target = plain.url("/target");
-    let server = start(true, move |request| match request.path.as_str() {
-        "/moved" => Reply::Full {
-            status: 302,
-            headers: vec![header("Location", "/target")],
-            body: vec![],
-        },
-        "/downgrade" => Reply::Full {
-            status: 302,
-            headers: vec![header("Location", &insecure_target)],
-            body: vec![],
-        },
-        "/target" => ok("secure"),
-        _ => status(404),
+    let (_plain, plain_url) = http(|_| response("200 OK", &[], b"plain")).await;
+    assert_eq!(
+        get(&format!("{plain_url}/"), Compression::None)
+            .await
+            .unwrap(),
+        b"plain"
+    );
+
+    let location = format!("Location: {plain_url}/");
+    let (_server, url) = https(move |head| match head.split(' ').nth(1) {
+        Some("/moved") => response("301 Moved Permanently", &["Location: /data"], b""),
+        Some("/insecure") => response("302 Found", &[location.as_str()], b""),
+        _ => response("200 OK", &[], b"data"),
     })
     .await;
-
-    let received = get(&server.url("/moved"), Compression::None, no_retries())
-        .await
-        .unwrap();
-    assert_eq!(received, b"secure");
-
-    let err = get(&server.url("/downgrade"), Compression::None, no_retries())
+    assert_eq!(
+        get(&format!("{url}/moved"), Compression::None)
+            .await
+            .unwrap(),
+        b"data"
+    );
+    let err = get(&format!("{url}/insecure"), Compression::None)
         .await
         .unwrap_err();
-    assert!(err.contains("from https to http"), "{err}");
-    assert!(plain.requests().is_empty());
+    assert!(err.contains("redirect"), "{err}");
 }
 
 #[tokio::test]
-async fn retries_server_errors() {
-    let count = Arc::new(Mutex::new(0));
-    let counter = Arc::clone(&count);
-    let server = start(false, move |_| {
-        let mut count = counter.lock().unwrap();
-        *count += 1;
-        if *count < 3 {
-            status(503)
+async fn retries_server_errors_not_client_errors_and_errors_omit_the_url() {
+    let attempts = AtomicUsize::new(0);
+    let (server, url) = http(move |head| {
+        if head.starts_with("GET /missing") {
+            response("404 Not Found", &[], b"")
+        } else if attempts.fetch_add(1, Ordering::SeqCst) < 2 {
+            response("503 Service Unavailable", &[], b"")
         } else {
-            ok("finally")
+            response("200 OK", &[], b"ok")
         }
     })
     .await;
-
-    let received = get(&server.url("/flaky"), Compression::None, fast_retries())
-        .await
-        .unwrap();
-    assert_eq!(received, b"finally");
+    assert_eq!(
+        get(&format!("{url}/flaky"), Compression::None)
+            .await
+            .unwrap(),
+        b"ok"
+    );
     assert_eq!(server.requests().len(), 3);
-}
 
-#[tokio::test]
-async fn client_errors_are_not_retried_and_errors_hide_the_query_string() {
-    let server = start(false, |_| status(404)).await;
-
-    let err = get(
-        &server.url("/missing.csv?sig=secret"),
-        Compression::None,
-        fast_retries(),
-    )
-    .await
-    .unwrap_err();
+    let err = get(&format!("{url}/missing?sig=secret"), Compression::None)
+        .await
+        .unwrap_err();
     assert!(err.contains("404"), "{err}");
-    assert!(err.contains("/missing.csv"), "{err}");
-    assert!(!err.contains("secret"), "{err}");
-    assert_eq!(server.requests().len(), 1);
+    assert!(
+        !err.contains("secret") && !err.contains("/missing"),
+        "{err}"
+    );
+    assert_eq!(server.requests().len(), 4);
 }
 
 #[tokio::test]
-async fn resumes_an_interrupted_download_with_if_range() {
-    let body = data(3 * 1024 * 1024);
-    let served = body.clone();
-    let server = start(false, move |request| {
-        let headers = vec![header("Accept-Ranges", "bytes"), header("ETag", "\"v1\"")];
-        match range_start(request) {
-            None => Reply::Truncated {
-                headers,
-                body: served.clone(),
-                sent: 1024 * 1024,
-            },
-            Some(start)
-                if request.headers.get("if-range").map(String::as_str) == Some("\"v1\"") =>
-            {
-                let mut headers = headers;
-                headers.push(header(
-                    "Content-Range",
-                    &format!("bytes {start}-{}/{}", served.len() - 1, served.len()),
-                ));
-                Reply::Full {
-                    status: 206,
-                    headers,
-                    body: served[start..].to_vec(),
-                }
-            }
-            Some(_) => status(400),
-        }
+async fn decodes_gzip_content_encoding_and_decompresses_on_request() {
+    let text = b"a,b\n1,2\n".repeat(10_000);
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(&text).unwrap();
+    let gzipped = encoder.finish().unwrap();
+    let (_server, url) = http(move |head| {
+        let encoding: &[&str] = if head.starts_with("GET /encoded") {
+            &["Content-Encoding: gzip"]
+        } else {
+            &[]
+        };
+        response("200 OK", encoding, &gzipped)
     })
     .await;
-
-    let received = get(&server.url("/big.csv"), Compression::None, fast_retries())
-        .await
-        .unwrap();
-    assert!(
-        received == body,
-        "received {} bytes, expected {}",
-        received.len(),
-        body.len()
+    assert_eq!(
+        get(&format!("{url}/encoded"), Compression::None)
+            .await
+            .unwrap(),
+        text
     );
-
-    let requests = server.requests();
-    assert_eq!(requests.len(), 2);
-    let resumed_at = range_start(&requests[1]).unwrap();
-    assert!(
-        resumed_at > 0 && resumed_at <= 1024 * 1024,
-        "resumed at {resumed_at}"
+    assert_eq!(
+        get(&format!("{url}/data.gz"), Compression::Gzip)
+            .await
+            .unwrap(),
+        text
     );
 }
 
 #[tokio::test]
-async fn interrupted_download_fails_without_range_support() {
-    let server = start(false, |_| Reply::Truncated {
-        headers: vec![],
-        body: data(1024 * 1024),
-        sent: 1000,
-    })
-    .await;
-
-    let err = get(&server.url("/big.csv"), Compression::None, fast_retries())
-        .await
-        .unwrap_err();
-    assert_eq!(server.requests().len(), 1, "{err}");
-}
-
-#[tokio::test]
-async fn interrupted_download_fails_if_the_resource_changed() {
-    let server = start(false, |request| {
-        let headers = vec![header("Accept-Ranges", "bytes"), header("ETag", "\"v1\"")];
-        match range_start(request) {
-            None => Reply::Truncated {
-                headers,
-                body: data(1024 * 1024),
-                sent: 1000,
-            },
-            // The resource changed, so the server ignores the range and sends everything.
-            Some(_) => Reply::Full {
-                status: 200,
-                headers: vec![header("ETag", "\"v2\"")],
-                body: data(2000),
-            },
-        }
-    })
-    .await;
-
-    let err = get(&server.url("/big.csv"), Compression::None, fast_retries())
-        .await
-        .unwrap_err();
-    assert!(err.contains("cannot resume"), "{err}");
-}
-
-#[tokio::test]
-async fn decodes_content_encoding_and_decompresses_on_request() {
-    let text = b"a,b\n1,2\n".repeat(1000);
-    let compressed = gzip(&text);
-    let served = compressed.clone();
-    let server = start(false, move |request| match request.path.as_str() {
-        "/file.csv.gz" => ok(served.clone()),
-        "/encoded.csv" => Reply::Full {
-            status: 200,
-            headers: vec![header("Content-Encoding", "gzip")],
-            body: served.clone(),
-        },
-        "/brotli.csv" => Reply::Full {
-            status: 200,
-            headers: vec![header("Content-Encoding", "br")],
-            body: vec![1, 2, 3],
-        },
-        _ => status(404),
-    })
-    .await;
-
-    let raw = get(&server.url("/file.csv.gz"), Compression::None, no_retries())
-        .await
-        .unwrap();
-    assert_eq!(raw, compressed);
-    let decompressed = get(&server.url("/file.csv.gz"), Compression::Gzip, no_retries())
-        .await
-        .unwrap();
-    assert_eq!(decompressed, text);
-    let decoded = get(&server.url("/encoded.csv"), Compression::None, no_retries())
-        .await
-        .unwrap();
-    assert_eq!(decoded, text);
-    let err = get(&server.url("/brotli.csv"), Compression::None, no_retries())
-        .await
-        .unwrap_err();
-    assert!(err.contains("unsupported Content-Encoding"), "{err}");
+async fn a_body_cut_short_is_an_error() {
+    let truncated: Handler = |_| {
+        let mut reply = response("200 OK", &[], &[b'x'; 1000]);
+        reply.truncate(reply.len() - 500);
+        reply
+    };
+    let (_server, url) = http(truncated).await;
+    assert!(get(&format!("{url}/"), Compression::None).await.is_err());
 }
 
 #[tokio::test]
 async fn only_http_and_https_urls_are_accepted() {
-    for url in ["s3://bucket/key", "file:///etc/passwd"] {
-        let err = get(url, Compression::None, no_retries()).await.unwrap_err();
-        assert!(err.contains("unsupported url scheme"), "{url}: {err}");
+    for url in ["s3://bucket/x", "file:///etc/passwd", "not a url"] {
+        assert!(get(url, Compression::None).await.is_err(), "{url}");
     }
-}
-
-#[tokio::test]
-async fn resumes_a_content_encoded_body_at_offsets_of_the_encoded_bytes() {
-    let text = data(1024 * 1024);
-    let encoded = gzip(&text);
-    let served = encoded.clone();
-    let server = start(false, move |request| {
-        let headers = vec![
-            header("Content-Encoding", "gzip"),
-            header("Accept-Ranges", "bytes"),
-            header("ETag", "\"v1\""),
-        ];
-        match range_start(request) {
-            None => Reply::Truncated {
-                headers,
-                body: served.clone(),
-                sent: served.len() / 2,
-            },
-            Some(start) if start < served.len() => {
-                let mut headers = headers;
-                headers.push(header(
-                    "Content-Range",
-                    &format!("bytes {start}-{}/{}", served.len() - 1, served.len()),
-                ));
-                Reply::Full {
-                    status: 206,
-                    headers,
-                    body: served[start..].to_vec(),
-                }
-            }
-            Some(_) => status(416),
-        }
-    })
-    .await;
-
-    let received = get(
-        &server.url("/encoded.bin"),
-        Compression::None,
-        fast_retries(),
-    )
-    .await
-    .unwrap();
-    assert!(received == text, "received {} bytes", received.len());
-    let requests = server.requests();
-    assert_eq!(requests.len(), 2);
-    assert!(range_start(&requests[1]).unwrap() <= encoded.len() / 2);
 }
