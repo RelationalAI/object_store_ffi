@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
       - run: cargo test --test post_quantum_tls --test url_stream --test url_stream_trust
-      - run: cargo test --lib url_stream::
+      - run: "cargo test --lib url_stream::"
   build:
     runs-on: ${{ matrix.os }}
     strategy:
