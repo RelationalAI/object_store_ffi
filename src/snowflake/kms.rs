@@ -149,7 +149,7 @@ impl CryptoMaterialProvider for SnowflakeStageS3Kms {
         let path = path.strip_prefix(&self.prefix).unwrap_or(path);
 
         let material_description: MaterialDescription =
-            deserialize_str(required_attribute(&attr, "x-amz-matdesc")?)
+            deserialize_str(required_attribute(attr, "x-amz-matdesc")?)
             .map_err(Error::deserialize_response_err("failed to deserialize matdesc"))?;
 
         let master_key = get_master_key(
@@ -160,15 +160,15 @@ impl CryptoMaterialProvider for SnowflakeStageS3Kms {
             &self.keyring,
         ).await?;
 
-        let cek = EncryptedKey::from_base64(required_attribute(&attr, "x-amz-key")?)
+        let cek = EncryptedKey::from_base64(required_attribute(attr, "x-amz-key")?)
             .map_err(ErrorKind::MaterialDecode)?;
         let cek = cek.decrypt_aes_ecb(&master_key)
             .map_err(ErrorKind::MaterialCrypt)?;
-        let iv = Iv::from_base64(required_attribute(&attr, "x-amz-iv")?)
+        let iv = Iv::from_base64(required_attribute(attr, "x-amz-iv")?)
             .map_err(ErrorKind::MaterialDecode)?;
 
         // The attribute may be absent for older writes; treat that as CBC.
-        let cek_alg = optional_attribute(&attr, "x-amz-cek-alg");
+        let cek_alg = optional_attribute(attr, "x-amz-cek-alg");
 
         let scheme = s3_content_scheme(cek_alg, cek.len())?;
 
@@ -307,7 +307,7 @@ impl CryptoMaterialProvider for SnowflakeStageAzureKms {
         let path = path.strip_prefix(&self.prefix).unwrap_or(path);
 
         let material_description: MaterialDescription =
-            deserialize_str(required_attribute(&attr, AZURE_MATDESC_KEY)?)
+            deserialize_str(required_attribute(attr, AZURE_MATDESC_KEY)?)
             .map_err(Error::deserialize_response_err("failed to deserialize matdesc"))?;
 
         let master_key = get_master_key(
@@ -319,7 +319,7 @@ impl CryptoMaterialProvider for SnowflakeStageAzureKms {
         ).await?;
 
         let encryption_data: EncryptionData =
-            deserialize_str(required_attribute(&attr, AZURE_ENCDATA_KEY)?)
+            deserialize_str(required_attribute(attr, AZURE_ENCDATA_KEY)?)
             .map_err(Error::deserialize_response_err("failed to deserialize encryption data"))?;
 
         let cek = EncryptedKey::from_base64(&encryption_data.wrapped_content_key.encrypted_key)

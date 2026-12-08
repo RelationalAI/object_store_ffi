@@ -82,11 +82,8 @@ impl object_store::CredentialProvider for S3StageCredentialProvider {
 
         let mut locked = self.cached.lock().await;
 
-        match locked.as_ref() {
-            Some(creds) => if creds.key_id == new_creds.aws_key_id {
-                return Ok(Arc::clone(creds));
-            }
-            _ => {}
+        if let Some(creds) = locked.as_ref() && creds.key_id == new_creds.aws_key_id {
+            return Ok(Arc::clone(creds));
         }
 
         // The session token is empty when testing against minio
@@ -256,7 +253,7 @@ impl RawResponse for StageInfoResponse {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn current_stage_info(
     config: *const RawConfig,
     response: *mut StageInfoResponse,
@@ -271,7 +268,7 @@ pub extern "C" fn current_stage_info(
                 let info_op = async {
                     let client = clients()
                         .try_get_with(config.get_hash(), Client::from_raw_config(config)).await?;
-                    Ok::<_, crate::Error>(client.extension.current_stage_info().await?)
+                    client.extension.current_stage_info().await
                 };
 
                 with_cancellation!(info_op, response);
@@ -280,7 +277,7 @@ pub extern "C" fn current_stage_info(
         }
         None => {
             response.into_error("object_store_ffi runtime not started (may be missing initialization)");
-            return CResult::Error;
+            CResult::Error
         }
     }
 }
@@ -319,7 +316,7 @@ pub(crate) fn validate_config_for_snowflake(map: &mut HashMap<String, String>, r
             .map(|s| s.parse::<u64>())
             .transpose()
             .map_err(|e| Error::invalid_config_src("Failed to parse `snowflake_stage_info_cache_ttl_secs`", e))?
-            .map(|n| std::time::Duration::from_secs(n)),
+            .map(std::time::Duration::from_secs),
         retry_config
     };
 
@@ -332,12 +329,12 @@ pub(crate) fn validate_config_for_snowflake(map: &mut HashMap<String, String>, r
            },
            keyring_capacity: match map.remove("snowflake_keyring_capacity").map(|s| s.parse::<usize>()) {
                Some(Ok(cap)) => cap,
-               Some(Err(e)) => return Err(Error::invalid_config_src("Failed to parse `snowflake_keyring_capacity`", e).into()),
+               Some(Err(e)) => return Err(Error::invalid_config_src("Failed to parse `snowflake_keyring_capacity`", e)),
                None => 100_000
            },
            keyring_ttl: match map.remove("snowflake_keyring_ttl_secs").map(|s| s.parse::<u64>()) {
                Some(Ok(secs)) => std::time::Duration::from_secs(secs),
-               Some(Err(e)) => return Err(Error::invalid_config_src("Failed to parse `snowflake_keyring_ttl_secs`", e).into()),
+               Some(Err(e)) => return Err(Error::invalid_config_src("Failed to parse `snowflake_keyring_ttl_secs`", e)),
                None => std::time::Duration::from_secs(10 * 60)
            }
         })
@@ -352,9 +349,9 @@ pub(crate) fn validate_config_for_snowflake(map: &mut HashMap<String, String>, r
         kms_config
     };
 
-    for (key, _value) in map {
+    for key in map.keys() {
         if key.starts_with("snowflake") {
-            return Err(Error::invalid_config(format!("Unknown config `{key}` found while validating snowflake config")).into());
+            return Err(Error::invalid_config(format!("Unknown config `{key}` found while validating snowflake config")));
         }
     }
 
@@ -381,7 +378,7 @@ pub(crate) async fn build_store_for_snowflake_stage(
             (stage_cipher, requested_cipher) => {
                 return Err(Error::invalid_config(
                     format!("Stage cipher {:?} does not match requested cipher ({:?})", stage_cipher, requested_cipher)
-                ).into());
+                ));
             }
         }
     }
@@ -464,7 +461,7 @@ pub(crate) async fn build_store_for_snowflake_stage(
 
             if let Some(test_endpoint) = &info.stage_info.test_endpoint {
                 builder = builder.with_endpoint(test_endpoint.to_string());
-                let mut azurite_host = url::Url::parse(&test_endpoint)
+                let mut azurite_host = url::Url::parse(test_endpoint)
                     .map_err(Error::invalid_config_err("failed to parse azurite_host"))?;
                 azurite_host.set_path("");
                 unsafe { std::env::set_var("AZURITE_BLOB_STORAGE_URL", azurite_host.as_str()) };

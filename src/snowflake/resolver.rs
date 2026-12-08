@@ -35,9 +35,8 @@ impl Resolve for HickoryResolverWithEdns {
 /// which reads from `/etc/resolve.conf`.
 fn new_resolver() -> std::io::Result<TokioAsyncResolver> {
     let (config, mut opts) = system_conf::read_system_conf().map_err(|e| {
-        std::io::Error::new(
-            std::io::ErrorKind::Other,
-            format!("error reading DNS system conf: {}", e),
+        std::io::Error::other(
+            format!("error reading DNS system conf: {}", e)
         )
     })?;
 

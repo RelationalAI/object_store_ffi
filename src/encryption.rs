@@ -161,7 +161,7 @@ impl Key {
             )),
         };
 
-        let encrypted_bytes = symm::encrypt(cipher, &encryption_key, None, &self)?;
+        let encrypted_bytes = symm::encrypt(cipher, encryption_key, None, &self)?;
 
         Ok(EncryptedKey { bytes: encrypted_bytes })
     }
@@ -195,7 +195,7 @@ impl EncryptedKey {
                 format!("Invalid key size: {n} bytes (expected 16 or 32)"),
             )),
         };
-        let bytes = symm::decrypt(cipher, &decryption_key, None, &self.bytes)?;
+        let bytes = symm::decrypt(cipher, decryption_key, None, &self.bytes)?;
 
         Ok(Key { bytes })
     }
@@ -236,14 +236,14 @@ pub(crate) fn encrypt(
     match material.scheme {
         CryptoScheme::Aes128Cbc | CryptoScheme::Aes256Cbc => {
             let ContentCryptoMaterial { scheme, cek, iv, .. } = material;
-            Ok(symm::encrypt(scheme.cipher(), &cek, Some(&iv), data)?)
+            Ok(symm::encrypt(scheme.cipher(), cek, Some(iv), data)?)
 
         },
         CryptoScheme::Aes256Gcm => {
             let ContentCryptoMaterial { scheme, cek, iv, aad, .. } = material;
             let aad_ref = aad.as_deref().unwrap_or_default();
             let mut tag = vec![0; scheme.tag_len()];
-            let mut ciphertext = encrypt_aead(scheme.cipher(), &cek, Some(&iv), aad_ref, data, &mut tag)?;
+            let mut ciphertext = encrypt_aead(scheme.cipher(), cek, Some(iv), aad_ref, data, &mut tag)?;
             // Postfix tag
             ciphertext.extend_from_slice(&tag);
             Ok(ciphertext)
@@ -260,10 +260,10 @@ pub(crate) fn decrypt(
         CryptoScheme::Aes128Cbc | CryptoScheme::Aes256Cbc => {
             let ContentCryptoMaterial { scheme, cek, iv, .. } = material;
             // Tolerate zero length without padding
-            if ciphertext.len() == 0 {
+            if ciphertext.is_empty() {
                 return Ok(vec![]);
             }
-            Ok(symm::decrypt(scheme.cipher(), &cek, Some(&iv), ciphertext)?)
+            Ok(symm::decrypt(scheme.cipher(), cek, Some(iv), ciphertext)?)
 
         },
         CryptoScheme::Aes256Gcm => {
@@ -271,7 +271,7 @@ pub(crate) fn decrypt(
             let aad_ref = aad.as_deref().unwrap_or_default();
             // Postfix tag
             let tag_offset = ciphertext.len().saturating_sub(AES_GCM_TAG_BYTES);
-            let data = decrypt_aead(scheme.cipher(), &cek, Some(&iv), aad_ref, &ciphertext[..tag_offset], &ciphertext[tag_offset..])?;
+            let data = decrypt_aead(scheme.cipher(), cek, Some(iv), aad_ref, &ciphertext[..tag_offset], &ciphertext[tag_offset..])?;
             Ok(data)
         }
     }
@@ -524,7 +524,7 @@ impl<R: AsyncRead> AsyncRead for CrypterReader<R> {
                     match this.reader.as_mut().poll_read(cx, &mut wrapped) {
                         Poll::Ready(res) => res?,
                         Poll::Pending => {
-                            if buf.filled().len() > 0 {
+                            if !buf.filled().is_empty() {
                                 // There is pending data in buf return Ready instead of Pending
                                 return Poll::Ready(Ok(()));
                             } else {
@@ -552,12 +552,12 @@ impl<R: AsyncRead> AsyncRead for CrypterReader<R> {
                         // buffer
                         this.inbuf.compact();
                     }
-                    if this.inbuf.unfilled().len() > 0 {
+                    if !this.inbuf.unfilled().is_empty() {
                         let mut wrapped = ReadBuf::new(this.inbuf.unfilled_mut());
                         match this.reader.as_mut().poll_read(cx, &mut wrapped) {
                             Poll::Ready(res) => res?,
                             Poll::Pending => {
-                                if buf.filled().len() > 0 {
+                                if !buf.filled().is_empty() {
                                     // There is pending data in buf return Ready instead of Pending
                                     return Poll::Ready(Ok(()));
                                 } else {
@@ -608,7 +608,7 @@ impl<R: AsyncRead> AsyncRead for CrypterReader<R> {
                     }
                 }
                 State::Flushing => {
-                    if this.outbuf.filled().len() > 0 {
+                    if !this.outbuf.filled().is_empty() {
                         let to_copy = this.outbuf.filled().len().min(buf.remaining());
                         buf.put_slice(&this.outbuf.filled()[..to_copy]);
                         this.outbuf.consume(to_copy);
@@ -771,8 +771,8 @@ impl<W: AsyncWrite> CrypterWriter<W> {
     fn flush_buf(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let mut this = self.project();
 
-        while this.buf.filled().len() > 0 {
-            match ready!(this.writer.as_mut().poll_write(cx, &this.buf.filled())) {
+        while !this.buf.filled().is_empty() {
+            match ready!(this.writer.as_mut().poll_write(cx, this.buf.filled())) {
                 Ok(0) => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::WriteZero,
@@ -812,7 +812,7 @@ impl<W: AsyncWrite> CrypterWriter<W> {
                         std::io::ErrorKind::UnexpectedEof,
                         "not enough written bytes for the required tag"
                     )
-                ).into();
+                );
             }
         }
         let amt = this.crypter.finalize(this.buf.unfilled_mut())?;
@@ -849,7 +849,7 @@ impl<W: AsyncWrite> AsyncWrite for CrypterWriter<W> {
         let last_bytes_offset = buf.len().saturating_sub(extract_tag_len);
         let last = &buf[last_bytes_offset..];
 
-        if last.len() > 0 {
+        if !last.is_empty() {
             let overflow = (last.len() + this.tag_buf.filled().len()).saturating_sub(extract_tag_len);
             if overflow > 0 {
                 // we have more bytes than extract_tag_len flush the excess to main buffer
@@ -867,7 +867,7 @@ impl<W: AsyncWrite> AsyncWrite for CrypterWriter<W> {
         // These bytes cannot be the tag, crypt them into main buffer
         let first = &buf[..last_bytes_offset];
 
-        if first.len() > 0 {
+        if !first.is_empty() {
             let amt = this.crypter.update(first, this.buf.unfilled_mut())?;
             this.buf.advance(amt);
             // crypter was updated, needs to be finalized
@@ -1267,7 +1267,7 @@ mod tests {
         flush_prob: f64
     ) -> Vec<u8> {
         let mut result = vec![];
-        let mut writer = CrypterWriter::new(&mut result, mode, &material).unwrap();
+        let mut writer = CrypterWriter::new(&mut result, mode, material).unwrap();
         let mut offset = 0;
         loop {
             let remaining = data.len() - offset;
@@ -1287,7 +1287,7 @@ mod tests {
             if offset == data.len() {
                 break;
             }
-            if rand::thread_rng().gen::<f64>() <= flush_prob {
+            if rand::thread_rng().r#gen::<f64>() <= flush_prob {
                 writer.flush().await.unwrap();
             }
         }
@@ -1303,7 +1303,7 @@ mod tests {
         max_read_size: usize
     ) -> Vec<u8> {
         let mut result = vec![0; data.len() + material.scheme.cipher().block_size() + material.scheme.tag_len()];
-        let mut reader = CrypterReader::new(Cursor::new(data), mode, &material).unwrap();
+        let mut reader = CrypterReader::new(Cursor::new(data), mode, material).unwrap();
         let mut offset = 0;
         loop {
             let remaining = result.len() - offset;

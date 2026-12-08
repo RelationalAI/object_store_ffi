@@ -21,7 +21,7 @@ pub(crate) fn size_to_ranges(object_size: usize, part_size: usize) -> Vec<Range<
     // then we will end up doing a single range get of the whole
     // object.
     let mut parts = object_size / part_size;
-    if object_size % part_size != 0 {
+    if !object_size.is_multiple_of(part_size) {
         parts += 1;
     }
     let mut part_ranges = Vec::with_capacity(parts);
@@ -31,7 +31,7 @@ pub(crate) fn size_to_ranges(object_size: usize, part_size: usize) -> Vec<Range<
     // Last part which handles sizes not divisible by part_size
     part_ranges.push(((parts-1)*part_size)..object_size);
 
-    return part_ranges;
+    part_ranges
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -45,6 +45,7 @@ pub enum Compression {
 
 impl TryFrom<*const c_char> for Compression {
     type Error = anyhow::Error;
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
     fn try_from(value: *const c_char) -> Result<Self, Self::Error> {
         if value.is_null() {
             Ok(Compression::None)
@@ -81,11 +82,8 @@ fn is_invalid_block_list_error(e: &std::io::Error) -> bool {
             break err;
         }
     };
-    if root.to_string().contains("InvalidBlockList") {
-        return true;
-    }
 
-    false
+    root.to_string().contains("InvalidBlockList")
 }
 
 pub(crate) struct UploadInfo {
@@ -181,47 +179,37 @@ impl BufWriter {
         BufWriter { state: State::Passthrough(inner), upload_info: Some(upload_info) }
     }
     pub(crate) fn with_max_concurrency(mut self, max_concurrency: usize) -> Self {
-        match self.state {
-            State::Passthrough(inner) => {
-                self.state = State::Passthrough(
-                    inner.with_max_concurrency(max_concurrency)
-                );
-            }
-            _ => {}
+        if let State::Passthrough(inner) = self.state {
+            self.state = State::Passthrough(
+                inner.with_max_concurrency(max_concurrency)
+            );
         }
         self
     }
     pub(crate) fn with_attributes(mut self, mut attributes: Attributes) -> Self {
-        match self.upload_info {
-            Some(ref info) => info.inject(&mut attributes),
-            None => {}
+        if let Some(ref info) = self.upload_info {
+            info.inject(&mut attributes);
         }
-        match self.state {
-            State::Passthrough(inner) => {
-                self.state = State::Passthrough(
-                    inner.with_attributes(attributes)
-                );
-            }
-            _ => {}
+        if let State::Passthrough(inner) = self.state {
+            self.state = State::Passthrough(
+                inner.with_attributes(attributes)
+            );
         }
         self
     }
     #[allow(unused)]
     pub(crate) fn with_tags(mut self, tags: TagSet) -> Self {
-        match self.state {
-            State::Passthrough(inner) => {
-                self.state = State::Passthrough(
-                    inner.with_tags(tags)
-                );
-            }
-            _ => {}
+        if let State::Passthrough(inner) = self.state {
+            self.state = State::Passthrough(
+                inner.with_tags(tags)
+            );
         }
         self
     }
 }
 
 fn other_err(msg: &str) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::Other, msg)
+    std::io::Error::other(msg)
 }
 
 impl AsyncWrite for BufWriter {
@@ -232,7 +220,7 @@ impl AsyncWrite for BufWriter {
     ) -> std::task::Poll<Result<usize, std::io::Error>> {
         match self.project().state.project() {
             StateProj::Passthrough(inner) => inner.poll_write(cx, buf),
-            StateProj::Validate(_) => return Poll::Ready(Err(other_err("cannot write after shutdown"))),
+            StateProj::Validate(_) => Poll::Ready(Err(other_err("cannot write after shutdown"))),
             StateProj::Moved => unreachable!("moved")
         }
     }
@@ -242,7 +230,7 @@ impl AsyncWrite for BufWriter {
     ) -> std::task::Poll<Result<(), std::io::Error>> {
         match self.project().state.project() {
             StateProj::Passthrough(inner) => inner.poll_flush(cx),
-            StateProj::Validate(_) => return Poll::Ready(Err(other_err("cannot flush after shutdown"))),
+            StateProj::Validate(_) => Poll::Ready(Err(other_err("cannot flush after shutdown"))),
             StateProj::Moved => unreachable!("moved")
         }
     }
@@ -408,19 +396,19 @@ impl<T: AsyncWrite> AsyncWrite for CompressedWriter<T> {
 pub(crate) fn with_decoder(compression: Compression, reader: impl AsyncBufRead + Unpin + Send + 'static) -> Box<dyn AsyncRead + Unpin + Send> {
     match compression {
         Compression::Gzip => {
-            return Box::new(async_compression::tokio::bufread::GzipDecoder::new(reader));
+            Box::new(async_compression::tokio::bufread::GzipDecoder::new(reader))
         }
         Compression::Deflate => {
-            return Box::new(async_compression::tokio::bufread::DeflateDecoder::new(reader));
+            Box::new(async_compression::tokio::bufread::DeflateDecoder::new(reader))
         }
         Compression::Zlib => {
-            return Box::new(async_compression::tokio::bufread::ZlibDecoder::new(reader));
+            Box::new(async_compression::tokio::bufread::ZlibDecoder::new(reader))
         }
         Compression::Zstd => {
-            return Box::new(async_compression::tokio::bufread::ZstdDecoder::new(reader));
+            Box::new(async_compression::tokio::bufread::ZstdDecoder::new(reader))
         }
         Compression::None => {
-            return Box::new(reader)
+            Box::new(reader)
         }
     }
 }
@@ -428,19 +416,19 @@ pub(crate) fn with_decoder(compression: Compression, reader: impl AsyncBufRead +
 pub(crate) fn _with_encoder(compression: Compression, writer: impl AsyncWrite + Unpin + Send + 'static) -> Box<dyn AsyncWrite + Unpin + Send> {
     match compression {
         Compression::Gzip => {
-            return Box::new(async_compression::tokio::write::GzipEncoder::new(writer));
+            Box::new(async_compression::tokio::write::GzipEncoder::new(writer))
         }
         Compression::Deflate => {
-            return Box::new(async_compression::tokio::write::DeflateEncoder::new(writer));
+            Box::new(async_compression::tokio::write::DeflateEncoder::new(writer))
         }
         Compression::Zlib => {
-            return Box::new(async_compression::tokio::write::ZlibEncoder::new(writer));
+            Box::new(async_compression::tokio::write::ZlibEncoder::new(writer))
         }
         Compression::Zstd => {
-            return Box::new(async_compression::tokio::write::ZstdEncoder::new(writer));
+            Box::new(async_compression::tokio::write::ZstdEncoder::new(writer))
         }
         Compression::None => {
-            return Box::new(writer)
+            Box::new(writer)
         }
     }
 }
@@ -458,8 +446,8 @@ pub(crate) unsafe fn cstr_to_path(cstr: &std::ffi::CStr) -> object_store::path::
         raw: cstr.to_str().expect("invalid utf8").to_string()
     };
 
-    let path: object_store::path::Path = std::mem::transmute(raw_path);
-    return path;
+    let path: object_store::path::Path = unsafe { std::mem::transmute(raw_path) };
+    path
 }
 
 pub(crate) unsafe fn string_to_path(string: String) -> object_store::path::Path {
@@ -467,8 +455,8 @@ pub(crate) unsafe fn string_to_path(string: String) -> object_store::path::Path 
         raw: string
     };
 
-    let path: object_store::path::Path = std::mem::transmute(raw_path);
-    return path;
+    let path: object_store::path::Path = unsafe { std::mem::transmute(raw_path) };
+    path
 }
 
 pub(crate) fn deserialize_slice<'a, T>(v: &'a [u8]) -> Result<T, serde_path_to_error::Error<serde_json::Error>>
