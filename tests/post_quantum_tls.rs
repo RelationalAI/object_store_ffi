@@ -1,5 +1,5 @@
-//! The object store clients do the hybrid post-quantum key exchange X25519MLKEM768 with a
-//! server that supports only that group, and still connect to classical-only servers.
+//! The object store clients prefer the hybrid post-quantum key exchange X25519MLKEM768, and
+//! still connect to servers without it.
 
 mod common;
 
@@ -7,14 +7,15 @@ use common::{response, start, TestCert};
 use object_store::{path::Path, ObjectStore};
 use rustls::crypto::aws_lc_rs::kx_group::{X25519, X25519MLKEM768};
 use rustls::crypto::SupportedKxGroup;
+use rustls::NamedGroup;
 
-async fn get_from_s3_over(
-    kx_group: &'static dyn SupportedKxGroup,
-) -> object_store::Result<Vec<u8>> {
+/// GETs an object over TLS from a server with the given key exchange groups, and returns
+/// the group of each connection.
+async fn get_from_s3_over(kx_groups: Vec<&'static dyn SupportedKxGroup>) -> Vec<NamedGroup> {
     // What `start()` does.
     object_store_ffi::install_default_crypto_provider();
     let cert = TestCert::new("post_quantum_tls");
-    let server = start(Some((&cert, vec![kx_group])), |_| {
+    let server = start(Some((&cert, kx_groups)), |_| {
         response("200 OK", &[], b"hello")
     })
     .await;
@@ -31,21 +32,22 @@ async fn get_from_s3_over(
             max_retries: 0,
             ..Default::default()
         })
-        .build()?;
-    Ok(store
-        .get(&Path::from("object"))
-        .await?
-        .bytes()
-        .await?
-        .to_vec())
+        .build()
+        .unwrap();
+    let object = store.get(&Path::from("object")).await.unwrap();
+    assert_eq!(object.bytes().await.unwrap(), &b"hello"[..]);
+    server.groups()
 }
 
 #[tokio::test]
-async fn object_store_client_does_a_post_quantum_key_exchange() {
-    assert_eq!(get_from_s3_over(X25519MLKEM768).await.unwrap(), b"hello");
+async fn object_store_client_prefers_the_post_quantum_key_exchange() {
+    // A client that supports the hybrid group but does not prefer it sends a key share for
+    // X25519 only, and this server then takes X25519.
+    let groups = get_from_s3_over(vec![X25519MLKEM768, X25519]).await;
+    assert_eq!(groups, [NamedGroup::X25519MLKEM768]);
 }
 
 #[tokio::test]
 async fn object_store_client_connects_to_classical_only_servers() {
-    assert_eq!(get_from_s3_over(X25519).await.unwrap(), b"hello");
+    assert_eq!(get_from_s3_over(vec![X25519]).await, [NamedGroup::X25519]);
 }
