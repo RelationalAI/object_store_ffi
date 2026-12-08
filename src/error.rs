@@ -31,25 +31,25 @@ impl Metadata {
         let mut report = String::new();
         if !self.attempts.is_empty() {
             let attempts_to_display = self.attempts.len().min(10);
-            write!(report, "Recent attempts ({} out of {}):\n", attempts_to_display, self.attempts.len()).unwrap();
+            writeln!(report, "Recent attempts ({} out of {}):", attempts_to_display, self.attempts.len()).unwrap();
             self.attempts
                 .iter()
                 .rev()
                 .take(10)
                 .rev()
                 .for_each(|info| {
-                    write!(
+                    writeln!(
                         report,
-                        "    reason: {:?} after {} retries\n",
+                        "    reason: {:?} after {} retries",
                         info.reason,
                         info.retries.unwrap_or_default()
                     ).unwrap()
                 });
         } else {
-            write!(report, "There were no attempts\n").unwrap();
+            writeln!(report, "There were no attempts").unwrap();
         }
-        write!(report, "Total retries: {}\n", self.retries()).unwrap();
-        write!(report, "Total Time: {:?}\n", self.start.elapsed()).unwrap();
+        writeln!(report, "Total retries: {}", self.retries()).unwrap();
+        writeln!(report, "Total Time: {:?}", self.start.elapsed()).unwrap();
         report
     }
 }
@@ -74,10 +74,9 @@ impl fmt::Display for Error {
             self.kind.chain()
                 .skip(1)
                 .enumerate()
-                .map(|(idx, cause)| {
-                    write!(formatter, "    {}: {}\n", idx, cause)
-                })
-                .collect::<Result<(), fmt::Error>>()?;
+                .try_for_each(|(idx, cause)| {
+                    writeln!(formatter, "    {}: {}", idx, cause)
+                })?;
         }
         if let Some(metadata) = self.metadata.as_ref() {
             let report = metadata.retry_report();
@@ -115,7 +114,7 @@ impl Error {
     where
         E: Into<Box<dyn StdError + Send + Sync + 'static>>
     {
-        return |e: E| Kind::InvalidConfig { msg: msg.into(), source: Some(e.into()) }.into()
+        |e: E| Kind::InvalidConfig { msg: msg.into(), source: Some(e.into()) }.into()
     }
     #[allow(unused)]
     pub(crate) fn deserialize_response(msg: impl Into<String>, error: serde_path_to_error::Error<serde_json::Error>) -> Error {
@@ -123,7 +122,7 @@ impl Error {
     }
     pub(crate) fn deserialize_response_err(msg: &'static str) -> impl Fn(serde_path_to_error::Error<serde_json::Error>) -> Error
     {
-        return |e| Kind::DeserializeResponse { response: msg.into(), source: e }.into()
+        |e| Kind::DeserializeResponse { response: msg.into(), source: e }.into()
     }
     pub(crate) fn invalid_response(msg: impl Into<String>) -> Error { Kind::InvalidResponse(msg.into()).into() }
     pub(crate) fn error_response(msg: impl Into<String>) -> Error { Kind::ErrorResponse(msg.into()).into() }
@@ -196,7 +195,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub(crate) fn chain(&self) -> Chain {
+    pub(crate) fn chain(&self) -> Chain<'_> {
         Chain(Some(self))
     }
 
@@ -212,9 +211,8 @@ impl Kind {
             },
             Kind::Wrapped(e) => return e.error_info(),
             Kind::Context { source, .. } => {
-                match source.downcast_ref::<Error>() {
-                    Some(e) => return e.error_info(),
-                    None => {}
+                if let Some(e) = source.downcast_ref::<Error>() {
+                    return e.error_info()
                 }
             }
             _ => {}
@@ -286,22 +284,20 @@ impl Kind {
 
             let error_debug = format!("{:?}", e);
             if error_debug.starts_with("Client {") {
-                if let Some(caps) = CLIENT_ERR_REGEX.captures(&error_debug) {
-                    if let Ok(status) = caps["status"].parse() {
-                        // If we find this error we try to extract the status code from its debug
-                        // representation
-                        return ErrorInfo {
-                            retries,
-                            reason: ErrorReason::Code(status)
-                        }
+                if let Some(caps) = CLIENT_ERR_REGEX.captures(&error_debug)
+                    && let Ok(status) = caps["status"].parse() {
+                    // If we find this error we try to extract the status code from its debug
+                    // representation
+                    return ErrorInfo {
+                        retries,
+                        reason: ErrorReason::Code(status)
                     }
                 }
-            } else if error_debug.starts_with("Reqwest {") {
-                if let Some(caps) = REQWEST_ERR_REGEX.captures(&error_debug) {
-                    // If we find this error we try to extract the retries from its debug
-                    // representation
-                    retries = caps["retries"].parse::<usize>().ok();
-                }
+            } else if error_debug.starts_with("Reqwest {")
+                && let Some(caps) = REQWEST_ERR_REGEX.captures(&error_debug) {
+                // If we find this error we try to extract the retries from its debug
+                // representation
+                retries = caps["retries"].parse::<usize>().ok();
             }
         }
         ErrorInfo { retries, reason: ErrorReason::Unknown }
@@ -421,7 +417,7 @@ impl RetryState {
             Ok((error, info, self.next_backoff()))
         } else {
             error.metadata = Some(Metadata {
-                start: self.start.clone(),
+                start: self.start,
                 attempts: self.attempts.clone()
             });
             Err(error)

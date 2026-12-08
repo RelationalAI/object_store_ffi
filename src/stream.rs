@@ -45,7 +45,7 @@ impl Client {
         };
 
         let encoded = CompressedWriter::new(compression, writer);
-        return Ok(Box::new(encoded));
+        Ok(Box::new(encoded))
     }
     pub(crate) async fn put_stream(&self, path: &Path, compression: Compression) -> crate::Result<BoxedUpload> {
         with_retries!(self, self.put_stream_impl(path, compression).await)
@@ -54,7 +54,7 @@ impl Client {
         let path = &self.full_path(path);
         // Perform head request and prefetch parts in parallel
         let result = self.store.get_opts(
-            &path,
+            path,
             object_store::GetOptions {
                 head: true,
                 ..Default::default()
@@ -72,7 +72,7 @@ impl Client {
                 async move { Some((state, range)) }
             })
             .map(|((client, path), range)| async move {
-                return tokio::spawn(async move {
+                tokio::spawn(async move {
                     let mut retry_state = RetryState::new(client.config.retry_config);
                     'retry: loop {
                         match client.store.get_range(&path, range.clone()).await.map_err(Into::into) {
@@ -94,10 +94,10 @@ impl Client {
                             }
                         }
                     }
-                }).await?;
+                }).await?
             })
             .buffered(self.config.multipart_get_concurrency)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+            .map_err(std::io::Error::other)
             .boxed();
 
         let reader: Box<dyn AsyncBufRead + Send + Unpin> = if let Some(cryptmp) = self.crypto_material_provider.as_ref() {
@@ -111,7 +111,7 @@ impl Client {
         };
 
         let decoded = with_decoder(compression, reader);
-        return Ok(Box::new(decoded));
+        Ok(Box::new(decoded))
     }
     pub(crate) async fn get_stream(&self, path: &Path, size_hint: usize, compression: Compression) -> crate::Result<BoxedReader> {
         with_retries!(self, self.get_stream_impl(path, size_hint, compression).await)
@@ -131,19 +131,19 @@ impl Client {
     }
     pub(crate) async fn download_prefix_impl(&self, remote_prefix: &Path, local_directory: &OsPath, compression: Compression) -> crate::Result<usize> {
         let values: Vec<_> = self.list_stream_impl(remote_prefix, None).await?
-            .flat_map(|c| futures_util::stream::iter(c))
+            .flat_map(futures_util::stream::iter)
             .map(|result| {
                 let client = self.clone();
                 let local_directory = local_directory.to_path_buf();
                 async move {
-                    return tokio::spawn(async move {
+                    tokio::spawn(async move {
                         let meta = result?;
                         let filename_str = meta.location.filename()
                             .ok_or_else(|| Error::invalid_response("Unable to determine the filename for remote path"))?;
                         let local_path = local_directory.join(filename_str);
                         client.download_impl(&meta.location, &local_path, compression).await?;
                         Ok::<_, crate::error::Error>(())
-                    }).await?;
+                    }).await?
                 }
             })
             .buffer_unordered(32)
@@ -191,10 +191,10 @@ impl Client {
             .map(|(local_path, remote_path, compression)| {
                 let client = self.clone();
                 async move {
-                    return tokio::spawn(async move {
+                    tokio::spawn(async move {
                         client.upload_impl(&local_path, &remote_path, compression).await?;
                         Ok::<_, crate::error::Error>(())
-                    }).await?;
+                    }).await?
                 }
             })
             .buffer_unordered(32)
@@ -249,11 +249,11 @@ pub struct ReadStream {
 
 impl From<BoxedReader> for Box<ReadStream> {
     fn from(value: BoxedReader) -> Self {
-        return Box::new(ReadStream { reader: BufReader::with_capacity(64 * 1024, value) });
+        Box::new(ReadStream { reader: BufReader::with_capacity(64 * 1024, value) })
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn destroy_read_stream(
     stream: *mut ReadStream
 ) -> CResult {
@@ -315,7 +315,7 @@ export_queued_op!(
     path: *const c_char, size_hint: usize, decompress: *const c_char
 );
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn read_from_stream(
     stream: *mut ReadStream,
     buffer: *mut u8,
@@ -367,14 +367,14 @@ pub extern "C" fn read_from_stream(
         }
         None => {
             response.into_error("object_store_ffi runtime not started (may be missing initialization)");
-            return CResult::Error;
+            CResult::Error
         }
     }
 }
 
 // Returns the amount of bytes that is currently available in the reader's buffer.
 // This function is synchronous and does not block.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn bytes_available(
     stream: *mut ReadStream
 ) -> c_longlong {
@@ -387,13 +387,13 @@ pub extern "C" fn bytes_available(
     };
 
     let available = wrapper.reader.buffer().len();
-    return available as c_longlong
+    available as c_longlong
 }
 
 // Checks if the end of stream is reached without changing the current
 // stream position. If EOS is not reached it ensures the internal buffer
 // has data available for a subsequent `read_from_stream`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn is_end_of_stream(
     stream: *mut ReadStream,
     response: *mut ReadResponse,
@@ -428,7 +428,7 @@ pub extern "C" fn is_end_of_stream(
         }
         None => {
             response.into_error("object_store_ffi runtime not started (may be missing initialization)");
-            return CResult::Error;
+            CResult::Error
         }
     }
 }
@@ -474,11 +474,11 @@ pub struct WriteStream {
 
 impl From<BoxedUpload> for Box<WriteStream> {
     fn from(value: BoxedUpload) -> Self {
-        return Box::new(WriteStream { writer: value, aborted: false });
+        Box::new(WriteStream { writer: value, aborted: false })
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn destroy_write_stream(
     writer: *mut WriteStream
 ) -> CResult {
@@ -553,7 +553,7 @@ export_queued_op!(
 // concurrently (concurrency == 8) to the backend.
 //
 // Flushing is not required, it is only exposed to give more control over the internal buffering.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn write_to_stream(
     stream: *mut WriteStream,
     buffer: *mut u8,
@@ -610,7 +610,7 @@ pub extern "C" fn write_to_stream(
         }
         None => {
             response.into_error("object_store_ffi runtime not started (may be missing initialization)");
-            return CResult::Error;
+            CResult::Error
         }
     }
 }
@@ -621,7 +621,7 @@ pub extern "C" fn write_to_stream(
 //
 // Failure to call this function may cause incomplete data parts to be written
 // to the backend, possibly incurring storage costs.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn shutdown_write_stream(
     stream: *mut WriteStream,
     response: *mut WriteResponse,
@@ -652,7 +652,6 @@ pub extern "C" fn shutdown_write_stream(
                         // TODO maybe abort on cancellation
                         tracing::warn!("operation was cancelled");
                         response.into_error("operation was cancelled");
-                        return;
                     }
                     res = shutdown_op => match res {
                         Ok(v) => {
@@ -671,7 +670,7 @@ pub extern "C" fn shutdown_write_stream(
         }
         None => {
             response.into_error("object_store_ffi runtime not started (may be missing initialization)");
-            return CResult::Error;
+            CResult::Error
         }
     }
 }

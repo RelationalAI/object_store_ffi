@@ -87,6 +87,7 @@ macro_rules! declare_metrics {
         }
 
         impl MetricsSnapshot {
+            #[allow(clippy::mutable_key_type)]
             pub fn current() -> MetricsSnapshot {
                 use ::metrics::Key;
                 use metrics_util::CompositeKey;
@@ -174,7 +175,7 @@ impl Drop for DurationGuard {
 #[macro_export]
 macro_rules! duration_on_drop {
     ($name: expr) => {
-        crate::metrics::DurationGuard::new($name)
+        $crate::metrics::DurationGuard::new($name)
     };
 }
 
@@ -215,7 +216,7 @@ unsafe impl GlobalAlloc for InstrumentedAllocator {
                 cell.set(0);
             }
         });
-        System.alloc(l)
+        unsafe { System.alloc(l) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, l: Layout) {
@@ -228,7 +229,7 @@ unsafe impl GlobalAlloc for InstrumentedAllocator {
                 cell.set(0);
             }
         });
-        System.dealloc(ptr, l);
+        unsafe { System.dealloc(ptr, l) };
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         LOCAL_METRICS.with(|cell| {
@@ -240,7 +241,7 @@ unsafe impl GlobalAlloc for InstrumentedAllocator {
                 cell.set(0);
             }
         });
-        System.realloc(ptr, layout, new_size)
+        unsafe { System.realloc(ptr, layout, new_size) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         LOCAL_METRICS.with(|cell| {
@@ -252,6 +253,6 @@ unsafe impl GlobalAlloc for InstrumentedAllocator {
                 cell.set(0);
             }
         });
-        System.alloc_zeroed(layout)
+        unsafe { System.alloc_zeroed(layout) }
     }
 }

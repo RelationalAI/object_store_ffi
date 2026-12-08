@@ -1,10 +1,10 @@
 #[cfg(feature = "sfcp")]
 mod sfcp {
     use anyhow::{anyhow, Context};
-    use clap::{Parser, Subcommand};
+    use clap::Parser;
     use object_store::path::Path;
     use object_store_ffi::Compression;
-    use std::path::{Path as OsPath, PathBuf};
+    use std::path::PathBuf;
     use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
     #[derive(Parser, Debug)]
@@ -104,6 +104,6 @@ mod sfcp {
 async fn main() -> anyhow::Result<()> {
     #[cfg(feature = "sfcp")]
     return sfcp::main().await;
-
+    #[cfg(not(feature = "sfcp"))]
     Ok(())
 }

@@ -100,12 +100,12 @@ impl RawResponse for BulkResponse {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn destroy_bulk_failed_entries(
     entries: *mut BulkFailedEntry,
     entry_count: u64
 ) -> CResult {
-    let boxed_slice = unsafe { Box::from_raw(std::slice::from_raw_parts_mut(entries, entry_count as usize)) };
+    let boxed_slice = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(entries, entry_count as usize)) };
     for entry in &*boxed_slice {
         // Safety: must properly drop all allocated fields from BulkFailedEntry here
         let _ = unsafe { CString::from_raw(entry.path.cast_mut()) };
@@ -133,7 +133,7 @@ async fn read_to_slice(reader: &mut BoxedReader, mut slice: &mut [u8]) -> crate:
     loop {
         match reader.read_buf(&mut slice).await {
             Ok(0) => {
-                if slice.len() == 0 {
+                if slice.is_empty() {
                     // TODO is there a better way to check for this?
                     let mut scratch = [0u8; 1];
                     if let Ok(0) = reader.read_buf(&mut scratch.as_mut_slice()).await {
@@ -183,7 +183,7 @@ impl Client {
             reader = Box::new(decrypter_reader);
         }
 
-        Ok(read_to_slice(&mut reader, slice).await?)
+        read_to_slice(&mut reader, slice).await
     }
     pub async fn get(&self, path: &Path, slice: &mut [u8]) -> crate::Result<usize> {
         counter!(metrics::total_get_ops).increment(1);
@@ -228,9 +228,9 @@ impl Client {
         with_retries!(self, self.delete_impl(path).await)
     }
 
-    async fn bulk_delete_impl(&self, og_paths: &Vec<Path>) -> crate::Result<Vec<(Path, crate::Error)>> {
+    async fn bulk_delete_impl(&self, og_paths: &[Path]) -> crate::Result<Vec<(Path, crate::Error)>> {
         // Add the client prefix to the provided paths if needed
-        let prefixed_paths = og_paths.into_iter().map(|path| self.full_path(path)).collect::<Vec<Path>>();
+        let prefixed_paths = og_paths.iter().map(|path| self.full_path(path)).collect::<Vec<Path>>();
         let stream = stream::iter(prefixed_paths.iter().map(|path| Ok(path.clone()))).boxed();
         let results = self.store.delete_stream(stream)
             .collect::<Vec<_>>().await;
@@ -239,7 +239,7 @@ impl Client {
         let num_results = results.len();
         let failures = results
             .into_iter()
-            .zip(og_paths.into_iter()) // Stops at the shorter iterator
+            .zip(og_paths.iter()) // Stops at the shorter iterator
             .filter_map(|(result, og_path)| {
                 match result {
                     Ok(_) => {
@@ -279,7 +279,7 @@ impl Client {
     async fn multipart_get_impl(&self, path: &Path, slice: &mut [u8]) -> crate::Result<usize> {
         let _guard = duration_on_drop!(metrics::multipart_get_attempt_duration);
         let result = self.store.get_opts(
-            &path,
+            path,
             object_store::GetOptions {
                 head: true,
                 ..Default::default()
@@ -287,8 +287,8 @@ impl Client {
         ).await?;
 
         let part_ranges = crate::util::size_to_ranges(result.meta.size, self.config.multipart_get_part_size);
-        let result_vec = self.store.get_ranges(&path, &part_ranges).await?;
-        let mut reader: BoxedReader = Box::new(StreamReader::new(stream::iter(result_vec).map(|b| Ok::<_, std::io::Error>(b))));
+        let result_vec = self.store.get_ranges(path, &part_ranges).await?;
+        let mut reader: BoxedReader = Box::new(StreamReader::new(stream::iter(result_vec).map(Ok::<_, std::io::Error>)));
 
         if let Some(cryptmp) = self.crypto_material_provider.as_ref() {
             let material = cryptmp.material_from_metadata(path.as_ref(), &result.attributes).await?;
@@ -297,7 +297,7 @@ impl Client {
             reader = Box::new(decrypter_reader);
         }
 
-        Ok(read_to_slice(&mut reader, slice).await?)
+        read_to_slice(&mut reader, slice).await
     }
     pub async fn multipart_get(&self, path: &Path, slice: &mut [u8]) -> crate::Result<usize> {
         with_retries!(self, self.multipart_get_impl(path, slice).await)
@@ -333,19 +333,19 @@ impl Client {
                     Ok(_) => {
                         writer.shutdown().await
                             .map_err(ErrorKind::BodyIo)?;
-                        return Ok(slice.len());
+                        Ok(slice.len())
                     }
                     Err(e) => {
                         writer.abort().await?;
-                        return Err(ErrorKind::BodyIo(e).into());
+                        Err(ErrorKind::BodyIo(e).into())
                     }
                 }
             }
             Err(e) => {
                 writer.abort().await?;
-                return Err(ErrorKind::BodyIo(e).into());
+                Err(ErrorKind::BodyIo(e).into())
             }
-        };
+        }
     }
     pub async fn multipart_put(&self, path: &Path, slice: &[u8]) -> crate::Result<usize> {
         with_retries!(self, self.multipart_put_impl(path, slice).await)
@@ -393,7 +393,7 @@ export_queued_op!(
     |config, response| {
         let slice: &[*const c_char] = unsafe { std::slice::from_raw_parts(path_c_array, num_paths) };
         let paths_vec: Vec<Path> = slice.iter().map(|ptr| {
-            unsafe { cstr_to_path(std::ffi::CStr::from_ptr(ptr.clone())) }
+            unsafe { cstr_to_path(std::ffi::CStr::from_ptr(*ptr)) }
         }).collect();
         Ok(Request::BulkDelete(paths_vec, config, response))
     },

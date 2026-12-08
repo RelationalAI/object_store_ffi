@@ -23,13 +23,13 @@ impl ListStream {
         let store: &'static dyn ObjectStore = unsafe { &*store_ptr };
         let stream = match (base_prefix, offset) {
             (None, None) => {
-                store.list(Some(&prefix)).chunks(1000).boxed()
+                store.list(Some(prefix)).chunks(1000).boxed()
             }
             (None, Some(offset)) => {
-                store.list_with_offset(Some(&prefix), offset).chunks(1000).boxed()
+                store.list_with_offset(Some(prefix), offset).chunks(1000).boxed()
             }
             (Some(base), Some(offset)) => {
-                store.list_with_offset(Some(&prefix), offset)
+                store.list_with_offset(Some(prefix), offset)
                     // Strip internal prefixes
                     .scan(base, |base, meta| {
                         let meta = meta.map(|mut meta| {
@@ -46,7 +46,7 @@ impl ListStream {
                     .boxed()
             }
             (Some(base), None) => {
-                store.list(Some(&prefix))
+                store.list(Some(prefix))
                     // Strip internal prefixes
                     .scan(base, |base, meta| {
                         let meta = meta.map(|mut meta| {
@@ -109,7 +109,7 @@ impl Client {
         let prefix = &self.full_path(prefix);
         let offset = offset.map(|o| self.full_path(o));
 
-        Ok(ListStream::new(&self, prefix, offset.as_ref()))
+        Ok(ListStream::new(self, prefix, offset.as_ref()))
     }
     pub(crate) async fn list_stream(&self, path: &Path, offset: Option<&Path>) -> crate::Result<ListStream> {
         with_retries!(self, self.list_stream_impl(path, offset).await)
@@ -171,12 +171,12 @@ impl RawResponse for ListResponse {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn destroy_list_entries(
     entries: *mut ListEntry,
     entry_count: u64
 ) -> CResult {
-    let boxed_slice = unsafe { Box::from_raw(std::slice::from_raw_parts_mut(entries, entry_count as usize)) };
+    let boxed_slice = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(entries, entry_count as usize)) };
     for entry in &*boxed_slice {
         // Safety: must properly drop all allocated fields from ListEntry here
         let _ = unsafe { CString::from_raw(entry.location.cast_mut()) };
@@ -237,7 +237,7 @@ export_queued_op!(
     prefix: *const c_char, offset: *const c_char
 );
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn destroy_list_stream(
     stream: *mut ListStream
 ) -> CResult {
@@ -296,7 +296,7 @@ export_queued_op!(
     prefix: *const c_char, offset: *const c_char
 );
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn next_list_stream_chunk(
     stream: *mut ListStream,
     response: *mut ListResponse,
@@ -332,7 +332,7 @@ pub extern "C" fn next_list_stream_chunk(
         }
         None => {
             response.into_error("object_store_ffi runtime not started (may be missing initialization)");
-            return CResult::Error;
+            CResult::Error
         }
     }
 }

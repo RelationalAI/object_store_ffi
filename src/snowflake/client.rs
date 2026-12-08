@@ -175,7 +175,7 @@ impl TryFrom<&SnowflakeStageInfo> for NormalizedStageInfo {
             let (bucket, prefix) = value.location.split_once('/')
                 .ok_or_else(|| Error::invalid_response("Stage information from snowflake is missing the bucket name"))?;
             let creds = value.creds.as_aws()?;
-            return Ok(NormalizedStageInfo::S3 {
+            Ok(NormalizedStageInfo::S3 {
                 bucket: bucket.to_string(),
                 prefix: prefix.to_string(),
                 region: value.region.clone(),
@@ -192,8 +192,8 @@ impl TryFrom<&SnowflakeStageInfo> for NormalizedStageInfo {
             let storage_account = value.storage_account
                 .clone()
                 .ok_or_else(|| Error::invalid_response("Stage information from snowflake is missing the storage account name"))?;
-            return Ok(NormalizedStageInfo::BlobStorage {
-                storage_account: storage_account,
+            Ok(NormalizedStageInfo::BlobStorage {
+                storage_account,
                 container: container.to_string(),
                 prefix: prefix.to_string(),
                 azure_sas_token: creds.azure_sas_token.clone(),
@@ -201,7 +201,7 @@ impl TryFrom<&SnowflakeStageInfo> for NormalizedStageInfo {
                 test_endpoint: value.test_endpoint.clone()
             })
         } else {
-            return Err(Error::not_implemented(format!("Location type {} is not implemented", value.location_type)));
+            Err(Error::not_implemented(format!("Location type {} is not implemented", value.location_type)))
         }
     }
 }
@@ -246,8 +246,10 @@ pub(crate) struct SnowflakeErrorData {
     query_id: String,
     request_id: Option<String>,
 }
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(untagged)]
+#[allow(dead_code)]
 enum SnowflakeQueryResponse {
     Success {
         data: SnowflakeQueryData,
@@ -271,6 +273,7 @@ enum SnowflakeQueryResponse {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
 struct SnowflakeQueryStatus {
     id: String,
     status: String,
@@ -281,12 +284,14 @@ struct SnowflakeQueryStatus {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
 struct SnowflakeStatusData {
     queries: Vec<SnowflakeQueryStatus>
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
 struct SnowflakeStatusResponse {
     data: SnowflakeStatusData
 }
@@ -342,10 +347,9 @@ impl SnowflakeJwtSigner {
 
         if let Ok(key_text) = std::str::from_utf8(&key_bytes) {
             let encoded_key: String = key_text.chars().filter(|c| !c.is_whitespace()).collect();
-            if let Ok(der_key) = STANDARD.decode(encoded_key.as_bytes()) {
-                if let Ok(key) = PKey::private_key_from_der(&der_key) {
-                    return Ok(key);
-                }
+            if let Ok(der_key) = STANDARD.decode(encoded_key.as_bytes())
+                && let Ok(key) = PKey::private_key_from_der(&der_key) {
+                return Ok(key);
             }
         }
 
@@ -613,7 +617,7 @@ impl SnowflakeClient {
 
         response.error_for_status_ref()?;
 
-        return Ok(true);
+        Ok(true)
     }
     pub(crate) async fn token(&self) -> crate::Result<String> {
         let mut locked = self.token.lock().await;
@@ -664,12 +668,12 @@ impl SnowflakeClient {
                         master_expiration: Instant::now() + Duration::from_secs(data.validity_in_seconds_mt)
                     });
 
-                    return Ok(data.session_token);
+                    Ok(data.session_token)
 
                 }
                 SnowflakeResponse::Error { data, code, message, .. } => {
                     *locked = None;
-                    return Err(Error::error_response(format!("Error (code: {}, query_id: {}): {}", code, data.query_id, message)).into())
+                    Err(Error::error_response(format!("Error (code: {}, query_id: {}): {}", code, data.query_id, message)))
                 }
             }
         } else {
@@ -701,7 +705,7 @@ impl SnowflakeClient {
                     "TOKEN": pat_token
                 });
 
-                let response = self.client.post(format!("{}/session/v1/login-request", config.endpoint))
+                self.client.post(format!("{}/session/v1/login-request", config.endpoint))
                     .header("Content-Type", "application/json")
                     .header("Accept", "application/snowflake")
                     .query(&qs)
@@ -709,9 +713,7 @@ impl SnowflakeClient {
                         "data": data
                     }))
                     .send()
-                    .await?;
-
-                response
+                    .await?
             } else if let (Some(username), Some(password)) = (&config.username, &config.password) {
                 // User Password Login
                 let mut qs = vec![
@@ -728,7 +730,7 @@ impl SnowflakeClient {
                     qs.push(("roleName", role));
                 }
 
-                let response = self.client.post(format!("{}/session/v1/login-request", config.endpoint))
+                self.client.post(format!("{}/session/v1/login-request", config.endpoint))
                     .header("Content-Type", "application/json")
                     .header("Accept", "application/snowflake")
                     .query(&qs)
@@ -741,9 +743,7 @@ impl SnowflakeClient {
                         }
                     }))
                     .send()
-                    .await?;
-
-                response
+                    .await?
             } else if let Some(private_key_path) = &config.private_key_path {
                 // Private Key Login
                 let username = config
@@ -771,8 +771,7 @@ impl SnowflakeClient {
                     qs.push(("roleName", role));
                 }
 
-                let response = self
-                    .client
+                self.client
                     .post(format!("{}/session/v1/login-request", config.endpoint))
                     .header("Content-Type", "application/json")
                     .header("Accept", "application/snowflake")
@@ -786,9 +785,7 @@ impl SnowflakeClient {
                         }
                     }))
                     .send()
-                    .await?;
-
-                response
+                    .await?
             } else {
                 // Master Token Login
                 let master_token = std::fs::read_to_string(config.master_token_path.as_deref().unwrap_or("/snowflake/session/token"))
@@ -805,7 +802,7 @@ impl SnowflakeClient {
                     qs.push(("warehouse", warehouse));
                 }
 
-                let response = self.client.post(format!("{}/session/v1/login-request", config.endpoint))
+                self.client.post(format!("{}/session/v1/login-request", config.endpoint))
                     .header("Content-Type", "application/json")
                     .header("Accept", "application/snowflake")
                     .query(&qs)
@@ -817,9 +814,8 @@ impl SnowflakeClient {
                         }
                     }))
                     .send()
-                    .await?;
+                    .await?
 
-                response
             };
 
             response.error_for_status_ref()?;
@@ -840,11 +836,11 @@ impl SnowflakeClient {
                         master_expiration: Instant::now() + Duration::from_secs(data.master_validity_in_seconds)
                     });
 
-                    return Ok(data.token);
+                    Ok(data.token)
 
                 }
                 SnowflakeResponse::Error { data, code, message, .. } => {
-                    return Err(Error::error_response(format!("Error (code: {}, query_id: {}): {}", code, data.query_id, message)).into())
+                    Err(Error::error_response(format!("Error (code: {}, query_id: {}): {}", code, data.query_id, message)))
                 }
             }
         }
@@ -936,9 +932,8 @@ impl SnowflakeClient {
         let query_data: SnowflakeQueryData = self
             .query(format!("SELECT get_presigned_url(@{}, '{}')", stage.as_ref(), path.as_ref()))
             .await?;
-        let url = query_data.rowset
-            .get(0)
-            .and_then(|r| r.get(0))
+        let url = query_data.rowset.first()
+            .and_then(|r| r.first())
             .and_then(|c| c.as_str())
             .ok_or_else(|| Error::invalid_response("Missing url from get_presigned_url response"))?;
         Ok(url.to_string())
@@ -1072,7 +1067,7 @@ mod tests {
                 metrics_util::debugging::DebugValue::Histogram(mut vals) => {
                     vals.sort();
                     let p = |v: f64| {
-                        if vals.len() == 0 {
+                        if vals.is_empty() {
                             0.0f64
                         } else {
                             *vals[((vals.len() as f64 * v).floor() as usize).min(vals.len() - 1)]
@@ -1199,7 +1194,6 @@ mod tests {
             println!("error_count {:?}", error_count);
         } else {
             println!("Ignoring test as it is not running on an SPCS service");
-            assert!(true);
         }
         Ok(())
     }

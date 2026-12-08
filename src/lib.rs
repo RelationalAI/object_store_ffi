@@ -128,8 +128,8 @@ pub struct Context {
     cancellation_token: CancellationToken
 }
 
-#[no_mangle]
-pub extern "C" fn cancel_context(ctx_ptr: *const Context) -> CResult {
+#[unsafe(no_mangle)]
+unsafe extern "C" fn cancel_context(ctx_ptr: *const Context) -> CResult {
     let ctx = unsafe { &*ctx_ptr };
     ctx.cancellation_token.cancel();
     CResult::Ok
@@ -150,6 +150,10 @@ pub struct ResponseGuard<T: RawResponse + 'static> {
 }
 
 impl<T: RawResponse> ResponseGuard<T> {
+    /// # Safety
+    ///
+    /// Callers must ensure response_ptr points to valid RawResponse memory until
+    /// the result callback is called with the provided handle.
     pub unsafe fn new(response_ptr: *mut T, handle: *const c_void) -> Self {
         let response = unsafe { &mut (*response_ptr) };
         *response.result_mut() = CResult::Uninitialized;
@@ -206,7 +210,7 @@ enum Request {
 unsafe impl Send for Request {}
 
 impl Request {
-    fn cancelled(&self) -> WaitForCancellationFuture {
+    fn cancelled(&self) -> WaitForCancellationFuture<'_> {
         match self {
             Request::Get( .. , response) => response.cancelled(),
             Request::Put( .. , response) => response.cancelled(),
@@ -249,10 +253,10 @@ impl Request {
 // Note that this will be linked in from the Julia process, we do not try
 // to link it while building this Rust lib.
 #[cfg(feature = "julia")]
-extern "C" {
+unsafe extern "C" {
     fn jl_adopt_thread() -> i32;
     fn jl_gc_safe_enter() -> i32;
-    fn jl_gc_disable_finalizers_internal() -> c_void;
+    fn jl_gc_disable_finalizers_internal() -> ();
 }
 
 // This is used to configure all aspects of the underlying
@@ -337,9 +341,11 @@ macro_rules! extract_and_parse {
 
 impl Config {
     fn extract_from_map(map: &mut HashMap<String, String>) -> crate::Result<Config> {
-        let mut config = Config::default();
-        config.retry_config = parse_retry_config(map)?;
-        config.prefix = map.remove("prefix");
+        let mut config = Config {
+            retry_config: parse_retry_config(map)?,
+            prefix: map.remove("prefix"),
+            ..Default::default()
+        };
         extract_and_parse!(map, config, multipart_get_threshold);
         extract_and_parse!(map, config, multipart_get_part_size);
         extract_and_parse!(map, config, multipart_get_concurrency);
@@ -378,7 +384,7 @@ pub struct Client {
 impl Client {
     // Caution: This function is not retried, retries must be handled internally.
     async fn from_raw_config(config: &RawConfig) -> crate::Result<Client> {
-        Ok(Client::from_config_map(config.as_map()?).await?)
+        Client::from_config_map(config.as_map()?).await
     }
     pub async fn from_config_map(mut map: HashMap<String, String>) -> crate::Result<Client> {
         let url = map.remove("url")
@@ -538,13 +544,13 @@ impl Default for StaticConfig {
 #[macro_export]
 macro_rules! with_retries {
     ($this:expr, $op: expr) => {{
-        let mut retry_state = crate::error::RetryState::new($this.config.retry_config.clone());
+        let mut retry_state = $crate::error::RetryState::new($this.config.retry_config.clone());
         'retry: loop {
             match $op {
                 Err(e) => {
                     match retry_state.should_retry(e) {
                         Ok((e, info, duration)) => {
-                            ::metrics::counter!(crate::metrics::total_retries).increment(info.retries.unwrap_or(1) as u64);
+                            ::metrics::counter!($crate::metrics::total_retries).increment(info.retries.unwrap_or(1) as u64);
                             tracing::info!("retrying error (reason: {:?}) after {:?}: {}", info.reason, duration, e);
                             tokio::time::sleep(duration).await;
                             continue 'retry;
@@ -601,7 +607,7 @@ macro_rules! destroy_with_runtime {
 
             CResult::Ok
         } else {
-            match crate::RT.get() {
+            match $crate::RT.get() {
                 Some(runtime) => {
                     // Enter runtime then destroy
                     let handle = runtime.handle();
@@ -621,7 +627,7 @@ macro_rules! destroy_with_runtime {
 #[macro_export]
 macro_rules! export_queued_op {
     ($name: ident, $response: ty, $builder: expr, $($v:ident: $t:ty),+) => {
-        #[no_mangle]
+        #[unsafe(no_mangle)]
         pub extern "C" fn $name($($v: $t),+, config: *const RawConfig, response: *mut $response, handle: *const c_void) -> CResult {
             let response = unsafe { ResponseGuard::new(response, handle) };
             let config = unsafe { & (*config) };
@@ -661,8 +667,8 @@ macro_rules! export_queued_op {
 #[macro_export]
 macro_rules! export_runtime_op {
     ($name: ident, $response: ty, $builder: expr, $state: ident, $asyncop: expr, $($v:ident: $t:ty),+) => {
-        #[no_mangle]
-        pub extern "C" fn $name(
+        #[unsafe(no_mangle)]
+        unsafe extern "C" fn $name(
             $($v: $t),+,
             response: *mut $response,
             handle: *const c_void
@@ -726,13 +732,16 @@ pub trait NotifyGuard {
     }
     fn set_error(&mut self, error: impl std::fmt::Display);
 
-    fn cancelled(&self) -> WaitForCancellationFuture {
+    fn cancelled(&self) -> WaitForCancellationFuture<'_> {
         self.context().cancellation_token.cancelled()
     }
     fn into_error(mut self, error: impl std::fmt::Display) where Self: Sized {
         self.ensure_active();
         self.set_error(error);
     }
+    /// # Safety
+    ///
+    /// Should only be called after a valid result callback has been set
     unsafe fn notify(&self) {
         self.ensure_active();
         result_cb(self.condition_handle());
@@ -767,13 +776,13 @@ pub fn install_default_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn start(
     config: StaticConfig,
     panic_callback: PanicCallback,
     result_callback: ResultCallback
 ) -> CResult {
-    if let Err(_) = STATIC_CONFIG.set(config) {
+    if STATIC_CONFIG.set(config).is_err() {
         tracing::warn!("Tried to start() runtime multiple times!");
         return CResult::Error;
     }
@@ -897,22 +906,22 @@ pub extern "C" fn start(
     CResult::Ok
 }
 
-#[no_mangle]
-pub extern "C" fn destroy_cstring(string: *mut c_char) -> CResult {
+#[unsafe(no_mangle)]
+unsafe extern "C" fn destroy_cstring(string: *mut c_char) -> CResult {
     let string = unsafe { std::ffi::CString::from_raw(string) };
     drop(string);
     CResult::Ok
 }
 
-#[no_mangle]
-pub extern "C" fn destroy_context(ctx_ptr: *const Context) -> CResult {
+#[unsafe(no_mangle)]
+unsafe extern "C" fn destroy_context(ctx_ptr: *const Context) -> CResult {
     let ctx = unsafe { Arc::from_raw(ctx_ptr) };
     drop(ctx);
     CResult::Ok
 }
 
 // Only used to simulate a panic
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn _trigger_panic() -> CResult {
     runtime().spawn(async move {
         panic!("oops");
@@ -921,7 +930,7 @@ pub extern "C" fn _trigger_panic() -> CResult {
 }
 
 // Only used to test destruction from Julia threads
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn _destroy_from_julia_thread() -> CResult {
     destroy_with_runtime!({
         // let's make sure we can spawn in here
@@ -936,7 +945,7 @@ pub extern "C" fn _destroy_from_julia_thread() -> CResult {
 // Only used to test destruction from Tokio threads
 // This MUST ONLY be called from a Julia thread as it will
 // enter the runtime.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn _destroy_in_tokio_thread() -> CResult {
     runtime().handle().block_on(async {
         destroy_with_runtime!({
@@ -950,7 +959,7 @@ pub extern "C" fn _destroy_in_tokio_thread() -> CResult {
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn current_metrics() -> *const c_char {
     let snapshot = metrics::MetricsSnapshot::current();
     let string = serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_string());
