@@ -9,6 +9,12 @@ on:
   workflow_dispatch:
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - run: cargo test --test post_quantum_tls --test url_stream
   build:
     runs-on: ${{ matrix.os }}
     strategy:

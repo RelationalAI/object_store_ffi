@@ -37,6 +37,9 @@ use crud_ops::{BulkResponse, Response};
 mod stream;
 use stream::{GetStreamResponse, PutStreamResponse};
 
+mod url_stream;
+pub use url_stream::get_url_stream_reader;
+
 mod metrics;
 pub use metrics::InstrumentedAllocator;
 
@@ -475,7 +478,7 @@ impl Client {
     }
 }
 
-fn parse_retry_config(map: &mut HashMap<String, String>) -> crate::Result<RetryConfig> {
+pub(crate) fn parse_retry_config(map: &mut HashMap<String, String>) -> crate::Result<RetryConfig> {
     let mut retry_config = RetryConfig::default();
     if let Some(value) = map.remove("max_retries") {
         retry_config.max_retries = value.parse()
@@ -748,6 +751,22 @@ pub trait NotifyGuard {
     }
 }
 
+/// Installs aws-lc-rs as the process-wide rustls `CryptoProvider`.
+///
+/// Every TLS client in this library (the `object_store` backends and the Snowflake client)
+/// is a `reqwest` client, and `reqwest` builds its TLS config from the process default
+/// provider, falling back to `ring` when none is installed. `ring` has no ML-KEM, so with
+/// the fallback all key exchanges are classical (X25519/P-256/P-384) and recorded traffic
+/// can be decrypted by a future quantum computer. With aws-lc-rs and rustls'
+/// `prefer-post-quantum` feature the client offers the hybrid X25519MLKEM768 group first
+/// and still falls back to the classical groups for servers that do not support it.
+///
+/// Idempotent: does nothing if a provider is already installed (e.g. by the embedding
+/// application).
+pub fn install_default_crypto_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 #[no_mangle]
 pub extern "C" fn start(
     config: StaticConfig,
@@ -772,6 +791,8 @@ pub extern "C" fn start(
     }
 
     tracing_subscriber::fmt::init();
+
+    install_default_crypto_provider();
 
     crate::metrics::setup_recorder();
     crate::metrics::init_metrics();
