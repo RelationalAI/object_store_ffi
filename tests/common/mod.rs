@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use rustls::crypto::{aws_lc_rs, CryptoProvider, SupportedKxGroup};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::NamedGroup;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
@@ -38,6 +39,7 @@ impl TestCert {
 pub struct Server {
     pub port: u16,
     requests: Arc<Mutex<Vec<String>>>,
+    groups: Arc<Mutex<Vec<NamedGroup>>>,
 }
 
 impl Server {
@@ -45,10 +47,16 @@ impl Server {
     pub fn requests(&self) -> Vec<String> {
         self.requests.lock().unwrap().clone()
     }
+
+    /// The key exchange group of each TLS connection so far.
+    pub fn groups(&self) -> Vec<NamedGroup> {
+        self.groups.lock().unwrap().clone()
+    }
 }
 
 /// Starts a server on localhost. With `tls`, it speaks TLS 1.3 only, with the given key
-/// exchange groups only, so a client that supports none of them fails its handshake.
+/// exchange groups only, so a client that supports none of them fails its handshake. Of the
+/// groups the client sent a key share for, it takes the first in this list.
 pub async fn start(
     tls: Option<(&TestCert, Vec<&'static dyn SupportedKxGroup>)>,
     handler: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static,
@@ -70,11 +78,14 @@ pub async fn start(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let requests = Arc::new(Mutex::new(vec![]));
-    let (recorded, handler) = (requests.clone(), Arc::new(handler));
+    let groups = Arc::new(Mutex::new(vec![]));
+    let (recorded, negotiated) = (requests.clone(), groups.clone());
+    let handler = Arc::new(handler);
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
             let (acceptor, recorded, handler) =
                 (acceptor.clone(), recorded.clone(), handler.clone());
+            let negotiated = negotiated.clone();
             tokio::spawn(async move {
                 let respond = move |head: &str| {
                     recorded.lock().unwrap().push(head.to_string());
@@ -83,6 +94,8 @@ pub async fn start(
                 match acceptor {
                     Some(acceptor) => {
                         if let Ok(tls) = acceptor.accept(tcp).await {
+                            let group = tls.get_ref().1.negotiated_key_exchange_group();
+                            negotiated.lock().unwrap().extend(group.map(|g| g.name()));
                             serve(tls, respond).await
                         }
                     }
@@ -91,7 +104,11 @@ pub async fn start(
             });
         }
     });
-    Server { port, requests }
+    Server {
+        port,
+        requests,
+        groups,
+    }
 }
 
 async fn serve(mut io: impl AsyncRead + AsyncWrite + Unpin, respond: impl FnOnce(&str) -> Vec<u8>) {
